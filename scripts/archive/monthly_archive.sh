@@ -13,6 +13,7 @@
 #
 # Installed on prod's crontab 2026-11-15:
 #   30 7 1 * * sudo -n /opt/meridian/scripts/archive/monthly_archive.sh >> /opt/meridian/artifacts/reads/cron.log 2>&1
+#   15 8 * * * sudo -n /opt/meridian/scripts/archive/monthly_archive.sh --ensure-only >> /opt/meridian/artifacts/reads/cron.log 2>&1
 set -euo pipefail
 M=/opt/meridian
 ARCH=$M/archive
@@ -32,23 +33,25 @@ sql() { docker exec -i meridian-postgres psql -U meridian -d meridian -v ON_ERRO
 log() { echo "monthly_archive $(date -u +%FT%TZ): $*"; }
 push() {   # push <title> <body>: the operator's ntfy topic from .env, never printed
   local topic server
-  topic=$(grep -E '^MERIDIAN_NTFY_TOPIC=' $M/.env | head -1 | cut -d= -f2- | tr -d '"'"'"' ')
-  server=$(grep -E '^MERIDIAN_NTFY_SERVER=' $M/.env | head -1 | cut -d= -f2- | tr -d '"'"'"' ')
+  topic=$( (grep -E '^MERIDIAN_NTFY_TOPIC=' $M/.env || true) | head -1 | cut -d= -f2- | tr -d '"'"'"' ')
+  server=$( (grep -E '^MERIDIAN_NTFY_SERVER=' $M/.env || true) | head -1 | cut -d= -f2- | tr -d '"'"'"' ')
   [ -n "$topic" ] || { log "no MERIDIAN_NTFY_TOPIC in .env; not pushed: $1"; return 0; }
   [ "$DRY" = 1 ] && { log "would push: $1 | $2"; return 0; }
   curl -s -m 20 -H "Title: $1" -d "$2" "${server:-https://ntfy.sh}/$topic" >/dev/null || log "push failed: $1"
 }
-# A CREATE ... PARTITION OF needs a brief exclusive lock on the parent while recorders write every
-# second; retry short lock waits instead of queueing behind them (30 tries took 2026-11-12's detach).
+# A CREATE ... PARTITION OF needs an exclusive lock on the parent, and a recorder holds its write
+# transaction open for a whole sweep: on Sunday 2026-11-15 sixty 3-s waits never got in. Each try
+# waits up to 20 s (writers queue behind it that long, no longer), and the daily --ensure-only run
+# goes at 08:15Z, when no game is live, so a month gets two weeks of quiet chances before it starts.
 locked() {
-  local i
-  for i in $(seq 1 60); do
+  local i out
+  for i in $(seq 1 40); do
     if out=$(docker exec -i meridian-postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -tA \
-               -c "SET lock_timeout = 3000; $1" 2>&1); then return 0; fi
+               -c "SET lock_timeout = 20000; $1" 2>&1); then return 0; fi
     echo "$out" | grep -q "lock timeout" || { echo "$out"; return 1; }
-    sleep 2
+    sleep 5
   done
-  echo "lock not obtained after 60 tries"; return 1
+  echo "lock not obtained after 40 tries"; return 1
 }
 
 # -- 1. the months ahead -------------------------------------------------------------------------
