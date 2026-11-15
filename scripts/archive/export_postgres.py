@@ -8,6 +8,12 @@ integer id) and the total length of every text column between postgres and the f
 checks differ is renamed *.parquet.BAD and reported; nothing on prod is changed. Writes a manifest
 (manifest.tsv): table, rows, parquet bytes, postgres bytes, verified, seconds.
 Skips a table whose verified file already exists, so a rerun resumes.
+
+Environment (2026-11-12, when the Mac tunnel kept dropping mid-copy and the run moved onto the box):
+  ONLY=schema.table,...   limit the run to these tables (scripts/archive/monthly_archive.sh sets it)
+  PG_DSN=...              on the box: host=postgres port=5432 ...; default is the Mac tunnel
+  DUCKDB_THREADS, DUCKDB_MEM, DUCKDB_TMP, ROW_GROUP_SIZE   the box is 7.6 GB and shared: a snapshot
+                          row carries its raw JSON, and 500,000-row groups ran out of a 1 GB cap
 """
 import duckdb, os, sys, time
 
@@ -23,7 +29,8 @@ def verify(c, schema, name, path):
     has_id = pg_types.get("id") in ("bigint", "integer", "smallint")
     text = [k for k, v in pg_types.items() if v in ("text", "character varying", "character")]
     js = [k for k, v in pg_types.items() if v in ("json", "jsonb")] if has_id else []
-    pg = ["count(*)::bigint"] + (["coalesce(sum(id),0)::numeric"] if has_id else []) + [f'coalesce(sum(octet_length("{x}")),0)::bigint' for x in text] \
+    # sum(id) crosses as text: a sum past 2**53 lost its last digits as a double (book_levels_y2026m10, 2026-11-12)
+    pg = ["count(*)::bigint"] + (["coalesce(sum(id),0)::text"] if has_id else []) + [f'coalesce(sum(octet_length("{x}")),0)::bigint' for x in text] \
         + [f'coalesce(sum(octet_length("{x}"::text)) FILTER (WHERE id % 997 = 0),0)::bigint' for x in js]
     pq = ["count(*)"] + (["coalesce(sum(id),0)::HUGEINT"] if has_id else []) + [f'coalesce(sum(strlen("{x}")),0)::BIGINT' for x in text] \
         + [f'coalesce(sum(strlen("{x}")) FILTER (WHERE id % 997 = 0),0)::BIGINT' for x in js]
@@ -40,14 +47,24 @@ def verify(c, schema, name, path):
 
 out = sys.argv[1]
 c = duckdb.connect()
+c.execute(f"SET threads={int(os.environ.get('DUCKDB_THREADS', '2'))}")
+c.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEM', '1GB')}'")                  # the box is 7.6 GB and shared
+c.execute("SET preserve_insertion_order=false")      # COPY need not buffer to keep row order
+if os.environ.get("DUCKDB_TMP"):
+    c.execute(f"SET temp_directory='{os.environ['DUCKDB_TMP']}'")   # the operator's laptop: two cores at most
+c.execute("INSTALL postgres")
 c.execute("LOAD postgres")
-c.execute("ATTACH 'host=127.0.0.1 port=15433 dbname=meridian user=meridian password=meridian' AS pg (TYPE postgres, READ_ONLY)")
+dsn = os.environ.get("PG_DSN", "host=127.0.0.1 port=15433 dbname=meridian user=meridian password=meridian")   # on the box: host=postgres port=5432
+c.execute(f"ATTACH '{dsn}' AS pg (TYPE postgres, READ_ONLY)")
 tables = c.execute("""
     SELECT * FROM postgres_query('pg', $$
       SELECT n.nspname, c.relname, pg_total_relation_size(c.oid)::bigint
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
       ORDER BY (c.relname LIKE '%y2026m0%') DESC, pg_total_relation_size(c.oid) ASC $$)""").fetchall()
+only = {t.strip() for t in os.environ.get("ONLY", "").split(",") if t.strip()}   # ONLY=schema.table,... limits the run
+if only:
+    tables = [t for t in tables if f"{t[0]}.{t[1]}" in only]
 man = os.path.join(out, "manifest.tsv")
 if not os.path.exists(man):
     open(man, "w").write("table\trows\tparquet_bytes\tpostgres_bytes\tverified\tseconds\n")
@@ -70,7 +87,7 @@ for schema, name, pgbytes in tables:
             except Exception:                   # no footer: the COPY was interrupted; start the table over
                 os.remove(path); reused = False
         if not reused:
-            c.execute(f"COPY (SELECT * FROM {src}) TO '{path}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 500000)")
+            c.execute(f"COPY (SELECT * FROM {src}) TO '{path}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {int(os.environ.get('ROW_GROUP_SIZE', '500000'))})")
         a, b = verify(c, schema, name, path)
         ok = a == b
         if not ok:
