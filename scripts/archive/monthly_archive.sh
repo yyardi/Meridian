@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
-# monthly_archive.sh [--month YYYY-MM] [--dry-run] [--ensure-only]
+# monthly_archive.sh [--month YYYY-MM] [--dry-run] [--ensure-only] [--auto-drop]
 #
 # The 1st of each month: make sure the next two months' partitions exist, export LAST month's
 # market_snapshots and book_levels to verified Parquet on this box (scripts/archive/export_postgres.py
 # in a throwaway container, against the local Postgres), and push the operator the result with the
-# one command that drops them from Postgres. It never drops anything itself: recorded data is moved,
-# never deleted, and a drop is the operator's yes (rule of 2026-10-06; drop_archived.sh is that yes).
+# one command that drops them from Postgres. Recorded data is moved, never deleted (rule of
+# 2026-10-06): without --auto-drop nothing leaves Postgres until the operator runs drop_archived.sh.
+# --auto-drop (the operator's standing yes, 2026-12-15) runs drop_archived.sh right after a fully
+# verified export; that script still refuses any table whose Parquet fails its checksum or whose row
+# count moved since the export. Read archived months back with core/archive.py.
 #
 # Why it exists: the 2026-10-07 archive was a one-off, Postgres grew ~4-5 GB a day after it, and the
 # 286 GB disk filled on 2026-11-12 and crashed Postgres. November also landed in the DEFAULT
 # partitions because nothing created its partition; --ensure-only creates the months ahead.
 #
 # Installed on prod's crontab 2026-11-15:
-#   30 7 1 * * sudo -n /opt/meridian/scripts/archive/monthly_archive.sh >> /opt/meridian/artifacts/reads/cron.log 2>&1
+#   30 7 1 * * sudo -n /opt/meridian/scripts/archive/monthly_archive.sh --auto-drop >> /opt/meridian/artifacts/reads/cron.log 2>&1
 #   15 8 * * * sudo -n /opt/meridian/scripts/archive/monthly_archive.sh --ensure-only >> /opt/meridian/artifacts/reads/cron.log 2>&1
 set -euo pipefail
 M=/opt/meridian
 ARCH=$M/archive
 PARENTS="market_snapshots book_levels"
 MIN_FREE_GB=10
-MONTH=""; DRY=0; ENSURE_ONLY=0
+MONTH=""; DRY=0; ENSURE_ONLY=0; AUTO_DROP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --month) MONTH=$2; shift 2;;
     --dry-run) DRY=1; shift;;
     --ensure-only) ENSURE_ONLY=1; shift;;
+    --auto-drop) AUTO_DROP=1; shift;;
     *) echo "monthly_archive: unknown argument $1"; exit 2;;
   esac
 done
@@ -124,7 +128,13 @@ for t in ${TABLES//,/ }; do
   lines="$lines $(echo "$row" | awk -F'\t' '{printf "%s %.1fM rows %.1f GB -> %.0f MB;", $1, $2/1e6, $4/1e9, $3/1e6}')"
 done
 (cd "$OUT" && sha256sum ./*.parquet > sha256sums.txt)
-if [ "$ok" = 1 ]; then
+if [ "$ok" = 1 ] && [ "$AUTO_DROP" = 1 ]; then
+  log "verified:$lines dropping from Postgres"
+  $M/scripts/archive/drop_archived.sh "$MONTH" > "$OUT/drop.log" 2>&1 || true
+  dropped=$(grep -c ": dropped" "$OUT/drop.log" || true)
+  log "drop: $(tr '\n' ' ' < "$OUT/drop.log")"
+  push "Meridian archive $MONTH: verified, ${dropped} dropped" "$lines $(tail -1 "$OUT/drop.log")"
+elif [ "$ok" = 1 ]; then
   log "verified:$lines"
   push "Meridian archive $MONTH verified" "$lines Drop from Postgres: sudo $M/scripts/archive/drop_archived.sh $MONTH"
 else

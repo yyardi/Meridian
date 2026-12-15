@@ -36,6 +36,11 @@ model = [
     "xgboost>=2.0",
     "scikit-learn>=1.4",
 ]
+# core/archive.py reads archived months from Parquet; scripts/archive/* export, verify and restore.
+# An extra, not a runtime dependency: the monthly export pip-installs it in a throwaway container.
+archive = [
+    "duckdb>=1.1",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
